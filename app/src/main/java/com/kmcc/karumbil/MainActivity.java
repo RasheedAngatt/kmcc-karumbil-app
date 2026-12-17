@@ -370,7 +370,7 @@ public class MainActivity extends AppCompatActivity {
                 if (raw.startsWith("{")) {
                     obj = new JSONObject(raw);
                 } else {
-                    Matcher m = Pattern.compile("<!--KMCC_APP_UPDATE:(\\{.*?\\})-->");
+                    Matcher m = Pattern.compile("<!--KMCC_APP_UPDATE:(\\{.*?\\})-->").matcher(raw);
                     if (m.find() && m.group(1) != null) {
                         obj = new JSONObject(m.group(1));
                     }
