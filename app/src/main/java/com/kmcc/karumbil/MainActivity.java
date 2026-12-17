@@ -15,6 +15,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.view.View;
@@ -47,12 +49,12 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class MainActivity extends AppCompatActivity {
 
     private static final String SITE_URL = "https://karumbilkmcc.blogspot.com/";
-    // Optional JSON URL hosted on your website / GitHub Raw containing:
-    // {"versionCode": 4, "versionName": "1.3", "apkUrl": "https://.../KMCC-Karumbil.apk"}
     private static final String UPDATE_JSON_URL = "";
 
     private WebView webView;
@@ -61,7 +63,16 @@ public class MainActivity extends AppCompatActivity {
     private Button btnRetry;
     private ValueCallback<Uri[]> filePathCallback;
     private long activeUpdateDownloadId = -1L;
+    private int queuedVersionCode = -1;
     private boolean receiverRegistered = false;
+    private final Handler updateHandler = new Handler(Looper.getMainLooper());
+    private final Runnable periodicUpdateRunnable = new Runnable() {
+        @Override
+        public void run() {
+            checkForAppUpdate();
+            updateHandler.postDelayed(this, 6L * 60L * 60L * 1000L);
+        }
+    };
 
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -169,6 +180,7 @@ public class MainActivity extends AppCompatActivity {
             swipeRefresh.setRefreshing(true);
             webView.clearCache(false);
             webView.loadUrl(SITE_URL);
+            checkForAppUpdate();
         });
 
         WebSettings settings = webView.getSettings();
@@ -189,6 +201,7 @@ public class MainActivity extends AppCompatActivity {
             hideNoInternetScreen();
             webView.clearCache(false);
             webView.reload();
+            checkForAppUpdate();
         });
 
         webView.addJavascriptInterface(new DownloadBridge(), "AndroidDownload");
@@ -264,6 +277,8 @@ public class MainActivity extends AppCompatActivity {
                         "AndroidDownload.saveFile(fr.result,'" + fileName.replace("'", "") + "',b.type||'" + mimeType + "');" +
                         "};fr.readAsDataURL(b);});})();";
                 webView.evaluateJavascript(js, null);
+            } else if (url.toLowerCase().contains(".apk")) {
+                startApkDownload(url, "Latest");
             } else {
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
@@ -275,6 +290,7 @@ public class MainActivity extends AppCompatActivity {
 
         loadSiteWithNetworkCheck(true);
         checkForAppUpdate();
+        updateHandler.postDelayed(periodicUpdateRunnable, 6L * 60L * 60L * 1000L);
     }
 
     @Override
@@ -299,6 +315,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         hideNoInternetScreen();
+        checkForAppUpdate();
         if (webView != null) {
             String curUrl = webView.getUrl();
             if (curUrl == null || curUrl.isEmpty() || "about:blank".equals(curUrl)) {
@@ -321,16 +338,25 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        updateHandler.removeCallbacks(periodicUpdateRunnable);
+    }
+
     private void checkForAppUpdate() {
         if (!isNetworkAvailable()) return;
-        if (UPDATE_JSON_URL == null || UPDATE_JSON_URL.trim().isEmpty()) return;
         Executors.newSingleThreadExecutor().execute(() -> {
             HttpURLConnection conn = null;
             try {
-                URL u = new URL(UPDATE_JSON_URL.trim());
+                String targetUrl = (UPDATE_JSON_URL != null && !UPDATE_JSON_URL.trim().isEmpty())
+                        ? UPDATE_JSON_URL.trim()
+                        : SITE_URL;
+                URL u = new URL(targetUrl);
                 conn = (HttpURLConnection) u.openConnection();
                 conn.setConnectTimeout(8000);
                 conn.setReadTimeout(8000);
+                conn.setRequestProperty("Cache-Control", "no-cache");
                 if (conn.getResponseCode() != 200) return;
 
                 BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()));
@@ -339,13 +365,25 @@ public class MainActivity extends AppCompatActivity {
                 while ((line = br.readLine()) != null) sb.append(line);
                 br.close();
 
-                JSONObject obj = new JSONObject(sb.toString());
-                int remoteCode = obj.optInt("versionCode", 0);
-                String apkUrl = obj.optString("apkUrl", "").trim();
-                String verName = obj.optString("versionName", "New");
+                String raw = sb.toString().trim();
+                JSONObject obj = null;
+                if (raw.startsWith("{")) {
+                    obj = new JSONObject(raw);
+                } else {
+                    Matcher m = Pattern.compile("<!--KMCC_APP_UPDATE:(\{.*?\})-->").matcher(raw);
+                    if (m.find() && m.group(1) != null) {
+                        obj = new JSONObject(m.group(1));
+                    }
+                }
 
-                if (remoteCode > BuildConfig.VERSION_CODE && apkUrl.startsWith("http")) {
-                    runOnUiThread(() -> startApkDownload(apkUrl, verName));
+                if (obj != null) {
+                    int remoteCode = obj.optInt("versionCode", 0);
+                    String apkUrl = obj.optString("apkUrl", "").trim();
+                    String verName = obj.optString("versionName", "New");
+                    if (remoteCode > BuildConfig.VERSION_CODE && remoteCode != queuedVersionCode && apkUrl.startsWith("http")) {
+                        queuedVersionCode = remoteCode;
+                        runOnUiThread(() -> startApkDownload(apkUrl, verName));
+                    }
                 }
             } catch (Exception ignored) {
             } finally {
@@ -358,7 +396,8 @@ public class MainActivity extends AppCompatActivity {
         try {
             DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
             if (dm == null) return;
-            String fileName = "KMCC-Karumbil-v" + verName + ".apk";
+            String safeVer = verName.replaceAll("[^a-zA-Z0-9._-]", "_");
+            String fileName = "KMCC-Karumbil-v" + safeVer + ".apk";
             DownloadManager.Request req = new DownloadManager.Request(Uri.parse(apkUrl))
                     .setTitle("KMCC Karumbil Update (" + verName + ")")
                     .setDescription("Downloading new application version...")
